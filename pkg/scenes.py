@@ -3,6 +3,7 @@ import sys
 sys.path.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'lib')) 
 
 import json
+import re
 import time
 import requests  # noqa
 import threading
@@ -56,7 +57,7 @@ class ScenesAdapter(Adapter):
         # Create the data directory if it doesn't exist yet
         if not os.path.isdir(self.data_path):
             print("making missing data directory")
-            os.mkdir(self.data_path)
+            os.makedirs(self.data_path, exist_ok=True)
         			
 			
         self.persistent_data = {}
@@ -135,10 +136,11 @@ class ScenesAdapter(Adapter):
             timer_scene_ids = list(self.persistent_data['timers'].keys())
         
             for timer_scene_id in timer_scene_ids:
-                if self.persistent_data['timers'][timer_scene_id]['time'] < time.time():
+                if self.persistent_data['timers'][timer_scene_id].get('start_time', 0) < time.time():
                     if self.DEBUG:
                         print("scenes init: pruning old scene timer: " + str(self.persistent_data['timers'][timer_scene_id]))
                     del self.persistent_data['timers'][timer_scene_id]
+                    self.should_save_persistent_data = True
             
         except Exception as ex:
             print("scenes init: caught error pruning old timers: " + str(ex))
@@ -242,9 +244,15 @@ class ScenesAdapter(Adapter):
     def clock(self):
         """ Runs every second """
         
+        previous_pass_time = time.monotonic()
         while self.running:
             
             time.sleep(1)
+            # If setting the previous scene took a long time, then timers that should have been run in the meantime are allowed to be late
+            current_pass_time = time.monotonic()
+            allowed_delay = 5 + (current_pass_time - previous_pass_time)
+            previous_pass_time = current_pass_time
+            now = time.time() # the same moment for all timers, as setting a scene can take a while
             
             try:
                 timer_scene_ids = list(self.persistent_data['timers'].keys())
@@ -255,17 +263,21 @@ class ScenesAdapter(Adapter):
                         
                     if not 'start_time' in self.persistent_data['timers'][timer_scene_id]:
                          del self.persistent_data['timers'][timer_scene_id]
-                         
-                    if self.persistent_data['timers'][timer_scene_id]['start_time'] < time.time() - 5:
+                         self.should_save_persistent_data = True
+                         continue
+                        
+                    if self.persistent_data['timers'][timer_scene_id]['start_time'] < now - allowed_delay:
                         if self.DEBUG:
                             print("scenes clock: deleting a timer that should have been acted on over 5 seconds ago: " + str(self.persistent_data['timers'][timer_scene_id]))
                         del self.persistent_data['timers'][timer_scene_id]
+                        self.should_save_persistent_data = True
                          
-                    elif self.persistent_data['timers'][timer_scene_id]['start_time'] < time.time():
+                    elif self.persistent_data['timers'][timer_scene_id]['start_time'] < now:
                         if self.DEBUG:
                             print("scenes clock: found a timer that should be run now: " + str(self.persistent_data['timers'][timer_scene_id]))
                         
                         del self.persistent_data['timers'][timer_scene_id]
+                        self.should_save_persistent_data = True
                         self.set_scene(timer_scene_id)
             
             except Exception as ex:
@@ -349,8 +361,14 @@ class ScenesAdapter(Adapter):
                         property_value = False
                     elif property_value == 'null' or property_value == '':
                         property_value = None
-                    elif property_value.isnumeric():
+                    elif isinstance(property_value, str) and re.match(r'^-?\d+(\.\d+)?$', property_value):
+                        # Only convert digit-only strings (optionally signed or decimal);
+                        # other strings (and non-strings such as null) are left untouched.
                         property_value = get_int_or_float(property_value)
+
+                    # In the user interface a value of 'unknown' or an empty value is stored as None. There is nothing to set in that case.
+                    if property_value is None:
+                        continue
                     
                     json_dict = {property_id:property_value}
                 
@@ -397,7 +415,12 @@ class ScenesAdapter(Adapter):
         
         self.running = False
         
-        self.devices['scenes-thing'].connected_notify(False)
+        if self.should_save_persistent_data:
+            self.should_save_persistent_data = False
+            self.save_persistent_data()
+
+        if 'scenes-thing' in self.devices:
+            self.devices['scenes-thing'].connected_notify(False)
         
 
 
@@ -424,26 +447,17 @@ class ScenesAdapter(Adapter):
             print("Saving to persistence data store")
 
         try:
-            if not os.path.isfile(self.persistence_file_path):
-                open(self.persistence_file_path, 'a').close()
-                if self.DEBUG:
-                    print("Created an empty persistence file")
-            else:
-                if self.DEBUG:
-                    print("Persistence file existed. Will try to save to it.")
+            if self.DEBUG:
+                print("saving: " + str(self.persistent_data))
 
-            with open(self.persistence_file_path) as f:
-                if self.DEBUG:
-                    print("saving: " + str(self.persistent_data))
-                try:
-                    with open( self.persistence_file_path, 'w' ) as f:
-                        json.dump( self.persistent_data, f, indent=4)
-                except Exception as ex:
-                    print("Error saving to persistence file: " + str(ex))
-                return True
+            # Write to a temporary file first, so that a crash can never leave behind a half-written file
+            temporary_file_path = self.persistence_file_path + '.tmp'
+            with open(temporary_file_path, 'w') as f:
+                json.dump(self.persistent_data, f, indent=4)
+            os.replace(temporary_file_path, self.persistence_file_path)
+            return True
 
         except Exception as ex:
-            if self.DEBUG:
                 print("Error: could not store data in persistent store: " + str(ex) )
         
         return False
@@ -591,15 +605,30 @@ class ScenesDevice(Device):
             print("update_scene_property: scene_names: " + str(scene_names))
         if len(scene_names) > 0:
             self.adapter.scene_names = scene_names
+            
+            # The enum contains scene names, but persistent_data['current_scene'] stores a
+            # scene_id (or a sentinel like "no name yet"). Translate the id to its name so
+            # the cached value is a member of the enum.
+            current_scene_value = self.adapter.persistent_data['current_scene']
+            for scene_id in scene_ids:
+                if current_scene_value == scene_id:
+                    current_scene_value = self.adapter.persistent_data['scenes'][scene_id]['name']
+                    break
+            if current_scene_value not in scene_names:
+                current_scene_value = 'no name yet'
+            enum_values = list(scene_names)
+            if 'no name yet' not in enum_values:
+                enum_values.append('no name yet')
+            
             self.properties["scenes"] = ScenesProperty(
                             self,
                             "scenes",
                             {
                                 'title': "Current scene",
                                 'type': 'string',
-                                'enum': scene_names,
+                                'enum': enum_values,
                             },
-                            self.adapter.persistent_data['current_scene'])
+                            current_scene_value)
 
             self.adapter.handle_device_added(self)
             self.notify_property_changed(self.properties["scenes"])
@@ -641,12 +670,13 @@ class ScenesProperty(Property):
                 print("property: set_value: " + str(value))
                 
             if self.id == 'scenes':
-                scene_ids = self.device.adapter.persistent_data['scenes'].keys()
+                scene_ids = list(self.device.adapter.persistent_data['scenes'].keys())
                 for scene_id in scene_ids:
                     if self.device.adapter.persistent_data['scenes'][scene_id]['name'] == str(value):
                         if self.device.adapter.DEBUG:
                             print("property: found scene_id for scene name: " + str(value) + " -> " + str(scene_id))
                         self.device.adapter.set_scene(str(scene_id))
+                        break
                 
         except Exception as ex:
             print("property: set_value error: " + str(ex))
@@ -899,7 +929,20 @@ class ScenesAPIHandler(APIHandler):
                             if scene_id in self.adapter.persistent_data['scenes']:
                                 del self.adapter.persistent_data['scenes'][scene_id]
                                 self.adapter.should_save_persistent_data = True
-                            
+                                
+                                # Remove timers that would start the deleted scene, so the
+                                # clock does not try to run a scene that no longer exists.
+                                timer_scene_ids = list(self.adapter.persistent_data['timers'].keys())
+                                for timer_scene_id in timer_scene_ids:
+                                    if timer_scene_id == scene_id:
+                                        del self.adapter.persistent_data['timers'][timer_scene_id]
+                                
+                                # Remove dangling next_scene_id references in the remaining scenes.
+                                for other_scene_id in self.adapter.persistent_data['scenes']:
+                                    other_scene = self.adapter.persistent_data['scenes'][other_scene_id]
+                                    if 'timer' in other_scene and other_scene['timer'] != None and 'next_scene_id' in other_scene['timer'] and other_scene['timer']['next_scene_id'] == scene_id:
+                                        del other_scene['timer']['next_scene_id']
+                                
                                 self.adapter.devices['scenes-thing'].update_scene_property()
                             
                                 state = True
@@ -986,7 +1029,7 @@ def get_int_or_float(v):
     
     if round(number_as_float) != number_as_float:
         #print("vvvv float")
-        return float( int( number_as_float * 100) / 100) 
+        return number_as_float
     else:
         #print("vvvv int")
         return number_as_int

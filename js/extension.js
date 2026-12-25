@@ -153,9 +153,10 @@
             // Finally, request the first data from the addon's API
             this.get_init_data();
 			let timers_counter = 0;
+			clearInterval(this.scenes_interval); // Show can be called multiple times
 			let content_el = this.view.querySelector('#extension-scenes-content-container');
 			if(content_el){
-				content_el.scenes_interval = setInterval(() => {
+				const scenes_interval = setInterval(() => {
 					
 					if(!content_el.classList.contains('extension-scenes-showing-second-page')){
 						this.generate_timers_list();
@@ -171,13 +172,17 @@
 						this.get_timers();
 					}
 					
-					if( !document.location.href.endsWith("extensions/scenes") ){
+					if( !content_el.isConnected || !document.location.href.endsWith("extensions/scenes") ){
 						//console.log("user navigated away from scenes addon. Stopping scenes interval");
-						clearInterval(content_el.scenes_interval);
-						document.getElementById('extension-scenes-view').innerHTML = '';
+						clearInterval(scenes_interval);
+						if(content_el.isConnected){
+							document.getElementById('extension-scenes-view').innerHTML = '';
+						}
+						return;
 					}
 					
 				},1000);
+				this.scenes_interval = scenes_interval;
 			}
             
 		}
@@ -300,21 +305,21 @@
                     return;
                 }
                 
-                let scene_names = [];
-				let reverse_lookup = {};
+                let scene_entries = [];
 				for (const [scene_id, details] of Object.entries(items)) {
 					if(typeof details['name'] == 'string' && details['name'].length){
-						reverse_lookup[ details['name'] ] = scene_id;
-						scene_names.push(details['name']);
+						// Keep the scene_id next to the name. A name -> id reverse_lookup would
+						// collapse scenes that share the same name, making them unreachable.
+						scene_entries.push({'name': details['name'], 'scene_id': scene_id});
 					}
 				}
 				
 				if(this.debug){
-					//console.log("scenes debug: regenerate_item: reverse_lookup: ", reverse_lookup);
+					//console.log("scenes debug: regenerate_item: scene_entries: ", scene_entries);
 				}
                 
                 // If the items list does not contain actual items, then stop
-                if(scene_names.length == 0){
+                if(scene_entries.length == 0){
                     let explanation_html = '<div id="extension-scenes-start-page-explanation" class="extension-scenes-flex">';
 					explanation_html += '<img src="/extensions/scenes/images/man_reading_on_couch.svg" alt="Man reading a book on a couch">';
 					explanation_html += '<div>';
@@ -344,15 +349,16 @@
 			    //console.log("original: ", original);
                 
 				
-                scene_names.sort();
+                scene_entries.sort((a, b) => (a['name'] < b['name'] ? -1 : (a['name'] > b['name'] ? 1 : 0)));
                 
-                //console.log("alphabetically sorted scene_names: ", scene_names);
+                //console.log("alphabetically sorted scene_entries: ", scene_entries);
                 
 				// Loop over all items in the list to create HTML for each item. 
                 // This is done by cloning an existing hidden HTML element, updating some of its values, and then appending it to the list element
-				for( var index in scene_names ){
+				for( var index in scene_entries ){
 					
-                    const item_name = scene_names[index];
+                    const item_name = scene_entries[index]['name'];
+                    const item_scene_id = scene_entries[index]['scene_id'];
                     //console.log("item_name: ", item_name);
 					var clone = original.cloneNode(true); // Clone the original item
 					clone.removeAttribute('id'); // Remove the ID from the clone
@@ -364,7 +370,7 @@
                     clone.querySelector(".extension-scenes-item-setter").setAttribute('data-name', item_name);
                     // Create a short description of what the scene does
                     
-					clone.querySelector(".extension-scenes-item-setter").setAttribute('data-scene_id', reverse_lookup[item_name]);
+					clone.querySelector(".extension-scenes-item-setter").setAttribute('data-scene_id', item_scene_id);
 					
 					
 					
@@ -373,7 +379,7 @@
                     //console.log("scene in regen length: ", Object.keys(items[item]).length);
                     
 					let item_description = '';
-					const scene_things_count = Object.keys(items[ reverse_lookup[ item_name ] ]['things']).length;
+					const scene_things_count = Object.keys(items[ item_scene_id ]['things']).length;
 					item_description += scene_things_count;
 					if(scene_things_count == 1){
 						item_description += ' thing'
@@ -382,9 +388,9 @@
 						item_description += ' things'
 					}
 					
-					if(typeof items[ reverse_lookup[ item_name ] ]['timer'] != 'undefined' && typeof items[ reverse_lookup[ item_name ] ]['timer']['next_scene_id'] == 'string'){
-						const next_scene_id = items[ reverse_lookup[ item_name ] ]['timer']['next_scene_id'];
-						if(typeof items[ next_scene_id ]['name'] == 'string' && items[ next_scene_id ]['name'].length){
+					if(typeof items[ item_scene_id ]['timer'] != 'undefined' && typeof items[ item_scene_id ]['timer']['next_scene_id'] == 'string'){
+						const next_scene_id = items[ item_scene_id ]['timer']['next_scene_id'];
+						if(typeof items[ next_scene_id ] != 'undefined' && typeof items[ next_scene_id ]['name'] == 'string' && items[ next_scene_id ]['name'].length){
 							const next_scene_name = items[ next_scene_id ]['name'];
 							item_description += ', starts ' + next_scene_name;
 						}
@@ -407,9 +413,7 @@
 						if(this.debug){
                         	console.log("scenes debug: clicked on button to edit scene: ", event.target.closest(".extension-scenes-item-setter").dataset);
 						}
-                        document.getElementById('extension-scenes-content-container').classList.add('extension-scenes-showing-second-page');
-                        document.getElementById('extension-scenes-view').style.zIndex = '3';
-                        this.edit_scene(event.target.closest(".extension-scenes-item-setter").dataset.scene_id);
+                        this.show_edit_page(event.target.closest(".extension-scenes-item-setter").dataset.scene_id);
                         // event.target.closest(".extension-scenes-item")
                     });
                     
@@ -418,7 +422,7 @@
                     const play_button = clone.querySelectorAll('.extension-scenes-item-play-button')[0];
 					
 					play_button.setAttribute('data-name', item_name);
-                    play_button.setAttribute('data-scene_id', reverse_lookup[ item_name ]);
+                    play_button.setAttribute('data-scene_id', item_scene_id);
 					
 					play_button.addEventListener('click', (event) => {
                         //console.log("play button click. event: ", event);
@@ -441,6 +445,7 @@
 								}
                                 const item_el = play_button.closest(".extension-scenes-item");
 								if(item_el){
+									document.querySelectorAll('.extension-scenes-last-selected').forEach((el) => el.classList.remove('extension-scenes-last-selected'));
 									item_el.classList.add('extension-scenes-last-selected');
 								}
                                 else{
@@ -460,7 +465,7 @@
 					// ADD DELETE BUTTON
 					const delete_button = clone.querySelectorAll('.extension-scenes-item-delete-button')[0];
                     delete_button.setAttribute('data-name', item_name);
-					delete_button.setAttribute('data-scene_id', reverse_lookup[ item_name ]);
+					delete_button.setAttribute('data-scene_id', item_scene_id);
                     
 					delete_button.addEventListener('click', (event) => {
                         //console.log("delete button click. event: ", event);
@@ -480,6 +485,7 @@
                                     //console.log('the item was deleted on the backend');
                                     
                                     event.target.closest(".extension-scenes-item").style.display = 'none'; // find the parent item
+                                    delete this.scenes[ item_scene_id ];
                                     // Remove the item form the list, or regenerate the entire list instead
                                     // parent4.removeChild(parent3);
                                 }
@@ -543,9 +549,14 @@
 				
 				let timer_name_el = document.createElement('span');
 				timer_name_el.classList.add('extension-scenes-timers-list-item-info-name');
-				timer_name_el.textContent = this.scenes[ scene_id ]['name']; //details['name'];
+				// Fall back to the name stored in the timer itself: the scene may already have been deleted.
+				let timer_scene_name = details['name'];
+				if(typeof this.scenes[ scene_id ] != 'undefined' && typeof this.scenes[ scene_id ]['name'] == 'string' && this.scenes[ scene_id ]['name'].length){
+					timer_scene_name = this.scenes[ scene_id ]['name'];
+				}
+				timer_name_el.textContent = timer_scene_name;
 				timer_name_el.addEventListener('click', () => {
-					this.edit_scene(details['scene_id']);
+					this.show_edit_page(details['scene_id']);
 				});
 				timer_info_container_el.appendChild(timer_name_el);
 				
@@ -557,7 +568,7 @@
 					timer_parent_name_el.classList.add('extension-scenes-timers-list-item-info-parent-name');
 					timer_parent_name_el.textContent = "Created by: " + this.scenes[ details['parent_scene_id'] ]['name'];
 					timer_parent_name_el.addEventListener('click', () => {
-						this.edit_scene(details['parent_scene_id']);
+						this.show_edit_page(details['parent_scene_id']);
 					});
 					timer_info_container_el.appendChild(timer_parent_name_el);
 				}
@@ -588,11 +599,11 @@
 					else if(seconds_to_go < (3600 * 2)){
 						timer_time_to_go_el.textContent = "Starting in " + Math.floor(seconds_to_go / 60) + " minutes";
 					}
-					else if(seconds_to_go < (38400 * 2)){
+					else if(seconds_to_go < (86400 * 2)){
 						timer_time_to_go_el.textContent = "Starting in " + Math.floor(seconds_to_go / 3600) + " hours";
 					}
 					else{
-						timer_time_to_go_el.textContent = "Starting in " + Math.floor(seconds_to_go / 38400) + " days";
+						timer_time_to_go_el.textContent = "Starting in " + Math.floor(seconds_to_go / 86400) + " days";
 					}
 					
 					timer_item_el.appendChild(timer_time_to_go_el);
@@ -646,6 +657,12 @@
     
     
     
+        // Switches to the edit page, and then loads the scene into it
+        show_edit_page(scene_id){
+        	document.getElementById('extension-scenes-content-container').classList.add('extension-scenes-showing-second-page');
+        	document.getElementById('extension-scenes-view').style.zIndex = '3';
+        	this.edit_scene(scene_id);
+        }
         edit_scene(scene_id){
 			if(this.debug){
 				console.log("scenes debug: in edit_scene. scene_id: ", scene_id);
@@ -661,6 +678,10 @@
 			if(typeof scene_id == 'string'){
 				scene_id_input_el.value = scene_id;
 			}
+			else{
+				// A new scene. Make sure it can't overwrite the scene that was edited before.
+				scene_id_input_el.value = '';
+			}
 			
 			const scene_name_input_el = this.view.querySelector('#extension-scenes-edit-name');
 			
@@ -675,9 +696,16 @@
             }
             
             document.getElementById('extension-scenes-edit-thing-settings').innerHTML = "";
+            // If another scene is opened while the things are still being loaded, then only the most recent one should be shown
+            this.edit_counter = (this.edit_counter || 0) + 1;
+            const edit_counter = this.edit_counter;
             
     		// Pre populating the original item that will be clones to create new ones
     	    API.getThings().then((things) => {
+    	    const thing_settings_el = document.getElementById('extension-scenes-edit-thing-settings');
+    	    if(edit_counter != this.edit_counter || thing_settings_el == null){
+    	    	return;
+    	    }
 			
     			this.all_things = things;
     			if(this.debug){
@@ -756,7 +784,10 @@
                 				property_title = properties[prop]['label'];
                 			}
 			
-                			var property_id = properties[prop]['forms'][0]['href'].substr(properties[prop]['forms'][0]['href'].lastIndexOf('/') + 1);
+                			var property_id = prop;
+                			if(properties[prop]['forms'] && properties[prop]['forms'].length && typeof properties[prop]['forms'][0]['href'] == 'string'){
+                				property_id = properties[prop]['forms'][0]['href'].substr(properties[prop]['forms'][0]['href'].lastIndexOf('/') + 1);
+                			}
                             //console.log("property_id: ", property_id);
                             
                             var read_only = false;
@@ -929,7 +960,9 @@
                         
                     }
     			}
-    	    });
+    	    }).catch((err) => {
+				console.error("scenes: could not load things: ", err);
+			});
 			
 			
 			
@@ -960,7 +993,7 @@
 			let timer_settings_time_unit_select_el = document.createElement('select');
 			timer_settings_time_unit_select_el.setAttribute('id','extension-scenes-edit-thing-timer-unit');
 			
-			const time_units = {'seconds':1,'minutes':60,'hours':3600,'days':38400};
+			const time_units = {'seconds':1,'minutes':60,'hours':3600,'days':86400};
 			
 			for (const [time_unit_name, time_unit_multiplier] of Object.entries(time_units)) {
 				let select_option_el = document.createElement('option');
@@ -1003,31 +1036,23 @@
 			// generate scene names select dropdown
 			let timer_settings_scene_select_el = document.createElement('select');
 			timer_settings_scene_select_el.setAttribute('id','extension-scenes-edit-thing-timer-next-scene');
-			let scene_names = ['-'];
-			let reverse_lookup = {};
+			let scene_entries = [{'name': '-', 'scene_id': ''}];
 			
 			for (const [select_scene_id, details] of Object.entries(this.scenes)) {
 				if(this.debug){
 					console.log(`Scenes debug: scene_id and details: ${select_scene_id}: ${details}`);
 				}
 				if(typeof details['name'] == 'string' && details['name'] != '-'){
-					scene_names.push(details['name']);
-					reverse_lookup[details['name']] = select_scene_id;
+					// Keep the scene_id next to the name so that scenes sharing the same name
+					// each remain selectable (a name -> id lookup would collapse them).
+					scene_entries.push({'name': details['name'], 'scene_id': select_scene_id});
 				}
 			}
 			
-			if(this.debug){
-				console.log("scenes debug: timer: reverse_lookup: ", reverse_lookup);
-			}
-			
-			for(let sn = 0; sn < scene_names.length; sn++){
+			for(let sn = 0; sn < scene_entries.length; sn++){
 				let select_option_el = document.createElement('option');
-				select_option_el.textContent = scene_names[sn];
-				if(scene_names[sn] == '-'){
-					select_option_el.setAttribute('value', '');
-				}else{
-					select_option_el.setAttribute('value', reverse_lookup[ scene_names[sn] ]);
-				}
+				select_option_el.textContent = scene_entries[sn]['name'];
+				select_option_el.setAttribute('value', scene_entries[sn]['scene_id']);
 				
 				timer_settings_scene_select_el.appendChild(select_option_el);
 			}
@@ -1054,6 +1079,13 @@
     
 	
 	
+        // crypto.randomUUID is only available on secure (https) connections
+        generate_id(){
+        	if(typeof crypto.randomUUID == 'function'){
+        		return crypto.randomUUID();
+        	}
+        	return 'scene-' + Date.now().toString(36) + '-' + Math.random().toString(36).substring(2, 12);
+        }
         save_scene(test){
             
             if(typeof test == 'undefined'){
@@ -1063,7 +1095,7 @@
 			const scene_id_input_el = document.getElementById('extension-scenes-edit-id');
 			let scene_id = scene_id_input_el.value;
             if(scene_id == ''){
-            	scene_id = crypto.randomUUID();
+            	scene_id = this.generate_id();
             }
 			
 			const scene_name = document.getElementById('extension-scenes-edit-name').value;
